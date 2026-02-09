@@ -557,7 +557,16 @@ check_firewall_security() {
         fi
     else
         print_finding "CRITICAL" "FW-000" "No firewall detected (UFW, firewalld, or iptables)"
-        print_info "  Install and configure a firewall: sudo apt install ufw && sudo ufw enable"
+
+        prompt_fix "FW-000" \
+            "No firewall software is installed. The system is completely exposed to
+  network-based attacks with no packet filtering in place." \
+            "A firewall will be installed and enabled. On Debian/Ubuntu, UFW will be
+  installed. On RHEL/CentOS/Fedora, firewalld will be installed.
+  SSH (port 22) will be allowed before enabling to prevent lockout." \
+            "To revert (Debian/Ubuntu): Run 'sudo ufw disable && sudo apt remove ufw'
+  To revert (RHEL/CentOS): Run 'sudo systemctl stop firewalld && sudo dnf remove firewalld'" \
+            fix_install_firewall
     fi
 
     # Check for common vulnerable open ports
@@ -639,6 +648,33 @@ fix_firewalld_enable() {
     systemctl start firewalld
     systemctl enable firewalld
     firewall-cmd --set-default-zone=public
+}
+
+fix_install_firewall() {
+    if command -v apt-get &>/dev/null; then
+        apt-get update -qq && apt-get install -y -qq ufw
+        ufw allow 22/tcp
+        ufw default deny incoming
+        ufw default allow outgoing
+        echo "y" | ufw enable
+    elif command -v dnf &>/dev/null; then
+        dnf install -y -q firewalld
+        systemctl start firewalld
+        systemctl enable firewalld
+        firewall-cmd --set-default-zone=public
+        firewall-cmd --permanent --add-service=ssh
+        firewall-cmd --reload
+    elif command -v yum &>/dev/null; then
+        yum install -y -q firewalld
+        systemctl start firewalld
+        systemctl enable firewalld
+        firewall-cmd --set-default-zone=public
+        firewall-cmd --permanent --add-service=ssh
+        firewall-cmd --reload
+    else
+        echo "Unable to determine package manager. Install a firewall manually."
+        return 1
+    fi
 }
 
 #-------------------------------------------------------------------------------
@@ -974,9 +1010,18 @@ check_web_security() {
         print_info "Checking webroot: $webroot"
 
         # Check for phpinfo
-        if find "$webroot" -name "phpinfo.php" -o -name "info.php" 2>/dev/null | grep -q .; then
+        local phpinfo_files=$(find "$webroot" -name "phpinfo.php" -o -name "info.php" 2>/dev/null)
+        if [[ -n "$phpinfo_files" ]]; then
             print_finding "HIGH" "WEB-030" "phpinfo.php or info.php found in webroot"
-            print_info "  These files expose sensitive server configuration"
+
+            prompt_fix "WEB-030" \
+                "phpinfo() files expose detailed server configuration including PHP version,
+  loaded modules, environment variables, and file paths. Attackers use this
+  information to identify vulnerabilities and plan targeted attacks." \
+                "The following files will be removed from the webroot:
+  $(echo "$phpinfo_files" | sed 's/^/    /')" \
+                "To revert: Recreate the files if needed for debugging, then remove again" \
+                fix_remove_phpinfo
         fi
 
         # Check for backup files
@@ -1100,6 +1145,11 @@ fix_webroot_git() {
 
 fix_webroot_writable() {
     find /var/www/html -type d -perm -0002 -exec chmod o-w {} \;
+}
+
+fix_remove_phpinfo() {
+    local webroot="/var/www/html"
+    find "$webroot" \( -name "phpinfo.php" -o -name "info.php" \) -exec rm -v {} \;
 }
 
 #-------------------------------------------------------------------------------
@@ -1332,6 +1382,15 @@ check_file_security() {
         if [[ $(echo "$world_writable" | wc -l) -eq 20 ]]; then
             print_info "  (Output limited to first 20 files)"
         fi
+
+        prompt_fix "FILE-004" \
+            "World-writable files can be modified by any user on the system.
+  This is a significant security risk, especially for configuration files
+  and web application files." \
+            "The world-writable permission bit will be removed from the files listed above.
+  Owner and group permissions will be preserved." \
+            "To revert: Run 'chmod o+w <file>' for each file that needs world-write access" \
+            fix_world_writable_files
     else
         print_ok "No world-writable files found"
     fi
@@ -1343,6 +1402,15 @@ check_file_security() {
         echo "$world_writable_dirs" | while read dir; do
             echo "    $dir"
         done
+
+        prompt_fix "FILE-005" \
+            "World-writable directories without the sticky bit allow any user to delete
+  or rename files owned by other users. The sticky bit ensures only the file
+  owner can delete their own files (as /tmp correctly uses)." \
+            "The sticky bit will be added to the directories listed above.
+  They will remain world-writable but users can only delete their own files." \
+            "To revert: Run 'chmod -t <directory>' for each directory" \
+            fix_sticky_bit_dirs
     else
         print_ok "No world-writable directories without sticky bit"
     fi
@@ -1386,10 +1454,27 @@ check_file_security() {
     print_info "Checking for potential credential files..."
 
     # Check for private keys
-    local private_keys=$(find /home /root /etc -name "*.pem" -o -name "id_rsa" -o -name "id_dsa" -o -name "id_ecdsa" -o -name "id_ed25519" 2>/dev/null)
+    # Search for key files, excluding /etc/ssl/certs (public CA certificates, not private keys)
+    local private_keys=$(find /home /root /etc -not -path "/etc/ssl/certs/*" \( -name "id_rsa" -o -name "id_dsa" -o -name "id_ecdsa" -o -name "id_ed25519" \) 2>/dev/null)
+    # Also check known private key directories
+    if [[ -d /etc/ssl/private ]]; then
+        local ssl_priv_keys=$(find /etc/ssl/private -type f 2>/dev/null)
+        private_keys="$private_keys"$'\n'"$ssl_priv_keys"
+    fi
+    # Check .pem files only if they contain actual private key material
+    local pem_files=$(find /home /root /etc -not -path "/etc/ssl/certs/*" -name "*.pem" 2>/dev/null)
+    for pem in $pem_files; do
+        if head -5 "$pem" 2>/dev/null | grep -qE "PRIVATE KEY"; then
+            private_keys="$private_keys"$'\n'"$pem"
+        fi
+    done
+    # Remove blank lines
+    private_keys=$(echo "$private_keys" | sed '/^$/d')
+
     if [[ -n "$private_keys" ]]; then
         print_info "Private key files found:"
         echo "$private_keys" | while read key; do
+            [[ -z "$key" ]] && continue
             local key_perms=$(stat -c "%a" "$key" 2>/dev/null)
             if [[ "$key_perms" != "600" ]] && [[ "$key_perms" != "400" ]]; then
                 print_finding "HIGH" "FILE-009" "Private key with weak permissions: $key ($key_perms)"
@@ -1416,6 +1501,14 @@ check_file_security() {
             echo "    $file"
         done
     fi
+}
+
+fix_world_writable_files() {
+    find / -xdev -type f -perm -0002 -not -path "/proc/*" -not -path "/sys/*" -exec chmod o-w {} \; 2>/dev/null
+}
+
+fix_sticky_bit_dirs() {
+    find / -xdev -type d \( -perm -0002 -a ! -perm -1000 \) -not -path "/proc/*" -not -path "/sys/*" -exec chmod +t {} \; 2>/dev/null
 }
 
 #-------------------------------------------------------------------------------
